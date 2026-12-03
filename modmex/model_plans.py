@@ -249,6 +249,10 @@ def _rust_node_for(expected_type: Any, globalns: dict[str, Any], base_model_type
         if issubclass(expected_type, Enum):
             return (NODE_ENUM, expected_type)
         if issubclass(expected_type, base_model_type):
+            # The Rust core builds a nested model straight from a dict and skips its field constraints
+            # (ge, le, min_length...), which run in Python. A model with constraints stays on the Python path.
+            if getattr(expected_type, "__modmex_has_constraints__", False):
+                return None
             core = getattr(expected_type, "__modmex_core__", None)
             schema = getattr(expected_type, "__modmex_rust_schema__", None)
             if core is not None and schema:
