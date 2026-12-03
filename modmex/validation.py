@@ -613,6 +613,9 @@ def _compile_constraints(field: dataclasses.Field[Any]) -> ConstraintValidators:
         return ()
 
     def validate_constraints(value: Any, loc: Loc) -> None:
+        # An optional field without a value has nothing to check: its type already allowed None.
+        if value is None:
+            return
         if gt is not None and not value > gt:
             raise _error(loc, f"must be > {gt}", "value_error.number.not_gt")
         if ge is not None and not value >= ge:
