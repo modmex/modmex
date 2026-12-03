@@ -67,3 +67,19 @@ def test_valid_nested_models_still_build_and_unconstrained_ones_keep_the_fast_pa
     if rust_backend.rust_core_available():
         assert WithPlain.__modmex_core__ is not None   # no constraints inside: still built in Rust
         assert Many.__modmex_core__ is None            # Point has constraints: Python builds and checks it
+
+
+class Home(BaseModel):
+    by_weekday: Optional[int] = Field(default=None, ge=0, le=6)
+    name: Optional[str] = Field(default=None, max_length=10)
+
+
+class Rules(BaseModel):
+    home: Optional[Home] = None
+
+
+def test_an_optional_constrained_field_without_a_value_is_left_alone() -> None:
+    assert Rules(home={"by_weekday": None, "name": None}).home.by_weekday is None
+    assert Home().name is None and Home(by_weekday=3).by_weekday == 3
+    with pytest.raises(ValidationError):
+        Rules(home={"by_weekday": 9})
