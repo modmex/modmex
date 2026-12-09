@@ -10,6 +10,8 @@ from dataclasses import MISSING, Field as DataclassField, dataclass, fields
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
+import operator
+import reprlib
 import sys
 import types
 import typing
@@ -98,7 +100,152 @@ def model_validator(mode: str = "before") -> Callable[[Callable[..., Any]], Call
     return decorator
 
 
+@reprlib.recursive_repr()
+def _dataclass_repr(self: Any) -> str:
+    """What dataclass's generated __repr__ returns: Class(field=value, ...) for the fields with repr=True."""
+    cls = type(self)
+    return f"{cls.__qualname__}(" + ", ".join(f"{name}={getattr(self, name)!r}" for name in cls.__modmex_repr_fields__) + ")"
+
+
+def _dataclass_eq(self: Any, other: Any) -> Any:
+    """What dataclass's generated __eq__ does: the same object, or the same class with equal compared fields."""
+    if self is other:
+        return True
+    if other.__class__ is self.__class__:
+        compared = self.__class__.__modmex_compare_getter__
+        return compared(self) == compared(other)
+    return NotImplemented
+
+
+_LAZY_MISSING = object()
+
+
+_LAZY_BUILDING = object()
+
+
+# The root model class (the first one built, BaseModel) and the attribute names of it that are properties or validators.
+_SCAN_ROOT: list[Any] = [None]
+
+
+def _scan_names(model_cls: type) -> list[str]:
+    """dir(model_cls), without walking what the root model class and object define (the same for every model): the names the class's
+    own MRO adds before the root, plus the root's properties and validators, sorted like dir()."""
+    root = _SCAN_ROOT[0]
+    if root is None or root[0] not in model_cls.__mro__:
+        return dir(model_cls)
+    root_cls, root_hits = root
+    names: set[str] = set(root_hits)
+    for klass in model_cls.__mro__:
+        if klass is root_cls:
+            break
+        names.update(klass.__dict__)
+    return sorted(names)
+
+
 class BaseModelMeta(type):
+    # ---- built on first use, cached in the class's own __dict__ (a subclass builds its own)
+    def _modmex_lazy(cls, key: str, build: Callable[[], Any]) -> Any:
+        cache = cls.__dict__.get("__modmex_lazy__")
+        if cache is None:
+            cache = {}
+            type.__setattr__(cls, "__modmex_lazy__", cache)
+        value = cache.get(key, _LAZY_MISSING)
+        if value is _LAZY_BUILDING:
+            return None  # a model that reaches itself while its own plan is built: as before, not available yet
+        if value is _LAZY_MISSING:
+            cache[key] = _LAZY_BUILDING
+            try:
+                value = build()
+            except BaseException:
+                del cache[key]
+                raise
+            cache[key] = value
+        return value
+
+    def _modmex_set(cls, key: str, value: Any) -> None:
+        """Set by hand (tests, a model that builds its own plan): later reads return it."""
+        cache = cls.__dict__.get("__modmex_lazy__")
+        if cache is None:
+            cache = {}
+            type.__setattr__(cls, "__modmex_lazy__", cache)
+        cache[key] = value
+
+    @property
+    def __modmex_rust_schema__(cls) -> Any:
+        return cls._modmex_lazy("rust_schema", lambda: _rust_schema_for(cls, cls.__modmex_fields__, cls.__modmex_base_model_type__))
+
+    @__modmex_rust_schema__.setter
+    def __modmex_rust_schema__(cls, value: Any) -> None:
+        cls._modmex_set("rust_schema", value)
+
+    @__modmex_rust_schema__.deleter
+    def __modmex_rust_schema__(cls) -> None:
+        (cls.__dict__.get("__modmex_lazy__") or {}).pop("rust_schema", None)
+
+    @property
+    def __modmex_rust_descriptors__(cls) -> Any:
+        return cls._modmex_lazy("rust_descriptors", lambda: _rust_field_descriptors(cls.__modmex_fields__, cls.__modmex_rust_schema__))
+
+    @__modmex_rust_descriptors__.setter
+    def __modmex_rust_descriptors__(cls, value: Any) -> None:
+        cls._modmex_set("rust_descriptors", value)
+
+    @__modmex_rust_descriptors__.deleter
+    def __modmex_rust_descriptors__(cls) -> None:
+        (cls.__dict__.get("__modmex_lazy__") or {}).pop("rust_descriptors", None)
+
+    @property
+    def __modmex_rust_fast_init__(cls) -> bool:
+        def build() -> bool:
+            schema = cls.__modmex_rust_schema__
+            return (
+                bool(schema)
+                and len(schema) == len(cls.__modmex_fields__)
+                and not cls.__modmex_field_validators__
+                and not cls.__modmex_model_validators__["before"]
+                and not cls.__modmex_model_validators__["after"]
+            )
+        return cls._modmex_lazy("rust_fast_init", build)
+
+    @__modmex_rust_fast_init__.setter
+    def __modmex_rust_fast_init__(cls, value: Any) -> None:
+        cls._modmex_set("rust_fast_init", value)
+
+    @__modmex_rust_fast_init__.deleter
+    def __modmex_rust_fast_init__(cls) -> None:
+        (cls.__dict__.get("__modmex_lazy__") or {}).pop("rust_fast_init", None)
+
+    @property
+    def __modmex_core__(cls) -> Any:
+        return cls._modmex_lazy(
+            "core",
+            lambda: rust_backend.build_model_core(cls, cls.__modmex_rust_descriptors__) if cls.__modmex_rust_fast_init__ else None,
+        )
+
+    @__modmex_core__.setter
+    def __modmex_core__(cls, value: Any) -> None:
+        cls._modmex_set("core", value)
+
+    @__modmex_core__.deleter
+    def __modmex_core__(cls) -> None:
+        (cls.__dict__.get("__modmex_lazy__") or {}).pop("core", None)
+
+    @property
+    def __modmex_dump_plan__(cls) -> Any:
+        plan = cls._modmex_lazy("dump_plan", lambda: _dump_plan_for(cls, None, cls.__modmex_base_model_type__))
+        if (cls.__dict__.get("__modmex_lazy__") or {}).get("dump_plan", _LAZY_MISSING) is plan:
+            type.__setattr__(cls, "__modmex_dump_plan_slot__", plan)
+        return plan
+    @__modmex_dump_plan__.setter
+    def __modmex_dump_plan__(cls, value: Any) -> None:
+        cls._modmex_set("dump_plan", value)
+        type.__setattr__(cls, "__modmex_dump_plan_slot__", value)
+
+    @__modmex_dump_plan__.deleter
+    def __modmex_dump_plan__(cls) -> None:
+        (cls.__dict__.get("__modmex_lazy__") or {}).pop("dump_plan", None)
+        type.__setattr__(cls, "__modmex_dump_plan_slot__", _LAZY_MISSING)
+
     def __new__(mcls, name: str, bases: tuple[type, ...], namespace: dict[str, Any]) -> type:
         for field_name, field_spec in tuple(namespace.items()):
             if field_name.startswith("__"):
@@ -107,8 +254,28 @@ class BaseModelMeta(type):
                 namespace[field_name] = field_spec.to_dataclass_field()
         
         model_cls = super().__new__(mcls, name, bases, namespace)
-        dataclass(model_cls, kw_only=True)
+        # dataclass builds __init__ (and __match_args__); __repr__ and __eq__ are shared functions set the way dataclass would set its own
+        # (only on a class that defines none), so Python compiles one method per model instead of three.
+        own_repr, own_eq = "__repr__" in model_cls.__dict__, "__eq__" in model_cls.__dict__
+        class_hash = model_cls.__dict__.get("__hash__", MISSING)
+        dataclass(model_cls, kw_only=True, repr=False, eq=False)
         model_fields = fields(model_cls)
+        model_cls.__modmex_repr_fields__ = tuple(field.name for field in model_fields if field.repr)
+        model_cls.__modmex_compare_fields__ = tuple(field.name for field in model_fields if field.compare)
+        compared = model_cls.__modmex_compare_fields__
+        # A tuple of the compared fields in C (attrgetter), as dataclass's generated __eq__ built in Python.
+        model_cls.__modmex_compare_getter__ = (
+            operator.attrgetter(*compared) if len(compared) > 1
+            else (lambda item, name=compared[0]: (getattr(item, name),)) if compared
+            else (lambda item: ())
+        )
+        if not own_repr:
+            model_cls.__repr__ = _dataclass_repr
+        if not own_eq:
+            model_cls.__eq__ = _dataclass_eq
+            # dataclass(eq=True) makes the class unhashable unless it set __hash__ itself (None next to its own __eq__ is Python's).
+            if class_hash is MISSING or (class_hash is None and own_eq):
+                model_cls.__hash__ = None  # type: ignore[assignment]
         base_model_type = next(
             (
                 getattr(base, "__modmex_base_model_type__", base)
@@ -173,51 +340,40 @@ class BaseModelMeta(type):
         model_cls.__modmex_dump_plan_cache__ = {}
         model_cls.__modmex_dump_plan_alias_cache__ = {}
         model_cls.__modmex_generic_cache__ = {}
-        model_cls.__modmex_properties__ = tuple(
-            attr_name
-            for attr_name in dir(model_cls)
-            if isinstance(getattr(model_cls, attr_name, None), property)
-        )
-        model_cls.__modmex_model_validators__ = {
-            mode: tuple(
-                attr_name
-                for attr_name in dir(model_cls)
-                if callable(getattr(model_cls, attr_name, None))
-                and getattr(getattr(model_cls, attr_name), "_validator_mode", None) == mode
-            )
-            for mode in ("before", "after")
-        }
-        model_cls.__modmex_field_validators__ = tuple(
-            (attr_name, getattr(getattr(model_cls, attr_name), "_validator_field"))
-            for attr_name in dir(model_cls)
-            if callable(getattr(model_cls, attr_name, None))
-            and getattr(getattr(model_cls, attr_name), "_validator_field", None)
-        )
+        # One pass over the class's attributes (dir order) finds its properties and validators. What the root model class (BaseModel)
+        # and object define is scanned once: a subclass only looks at the names its own classes add, plus the root's hits.
+        properties: list[str] = []
+        model_validators: dict[str, list[str]] = {"before": [], "after": []}
+        field_validators: list[tuple[str, Any]] = []
+        for attr_name in _scan_names(model_cls):
+            attr = getattr(model_cls, attr_name, None)
+            if isinstance(attr, property):
+                properties.append(attr_name)
+                continue
+            if not callable(attr):
+                continue
+            mode = getattr(attr, "_validator_mode", None)
+            if mode in model_validators:
+                model_validators[mode].append(attr_name)
+            validated_field = getattr(attr, "_validator_field", None)
+            if validated_field:
+                field_validators.append((attr_name, validated_field))
+        if model_cls.__dict__.get("__modmex_scan_root__") is None and base_model_type is model_cls and _SCAN_ROOT[0] is None:
+            hits = set(properties) | {n for names in model_validators.values() for n in names} | {n for n, _ in field_validators}
+            _SCAN_ROOT[0] = (model_cls, hits)
+        model_cls.__modmex_properties__ = tuple(properties)
+        model_cls.__modmex_model_validators__ = {mode: tuple(names) for mode, names in model_validators.items()}
+        model_cls.__modmex_field_validators__ = tuple(field_validators)
         model_cls.__modmex_required_field_names__ = tuple(
             field.name
             for field in model_fields
             if field.default is MISSING and field.default_factory is MISSING
         )
-        model_cls.__modmex_rust_schema__ = _rust_schema_for(model_cls, model_fields, base_model_type)
-        model_cls.__modmex_rust_descriptors__ = _rust_field_descriptors(
-            model_fields,
-            model_cls.__modmex_rust_schema__,
-        )
-        model_cls.__modmex_rust_fast_init__ = (
-            bool(model_cls.__modmex_rust_schema__)
-            and len(model_cls.__modmex_rust_schema__) == len(model_fields)
-            and not model_cls.__modmex_field_validators__
-            and not model_cls.__modmex_model_validators__["before"]
-            and not model_cls.__modmex_model_validators__["after"]
-        )
-        model_cls.__modmex_dump_plan__ = _dump_plan_for(model_cls, None, base_model_type)
-        model_cls.__modmex_core__ = (
-            rust_backend.build_model_core(model_cls, model_cls.__modmex_rust_descriptors__)
-            if model_cls.__modmex_rust_fast_init__
-            else None
-        )
+        model_cls.__modmex_dump_plan_slot__ = _LAZY_MISSING  # its own (a subclass never reads its parent's plan)
+        # The Rust schema, its descriptors and core, and the dump plan are built the first time they are used (the properties below):
+        # a process pays only for the models it validates or dumps, not for every model it imports.
         original_init = model_cls.__init__
-        model_core = model_cls.__modmex_core__
+        model_core: Any = _LAZY_BUILDING
         field_names = model_cls.__modmex_field_names__
         validation_alias_map = model_cls.__modmex_validation_alias_map__
         has_validation_aliases = model_cls.__modmex_has_validation_aliases__
@@ -226,6 +382,9 @@ class BaseModelMeta(type):
         has_internal_field_hooks = model_cls.__modmex_has_internal_field_hooks__
 
         def new_init(self: Any, *args: Any, **kwargs: Any) -> None:
+            nonlocal model_core
+            if model_core is _LAZY_BUILDING:
+                model_core = model_cls.__modmex_core__
             normalized_kwargs = kwargs
             if has_validation_aliases and kwargs:
                 for alias_name, field_name in validation_alias_map.items():
@@ -420,7 +579,7 @@ class BaseModel(metaclass=BaseModelMeta):
         if exclude is None and not include_excluded and not type_serializers:
             if not has_serialization_aliases:
                 dump_plan = (
-                    type(self).__modmex_dump_plan__
+                    (plan if (plan := type(self).__modmex_dump_plan_slot__) is not _LAZY_MISSING else type(self).__modmex_dump_plan__)
                     if profile is None
                     else _dump_plan_for(
                         type(self),
@@ -476,7 +635,7 @@ class BaseModel(metaclass=BaseModelMeta):
             has_serialization_aliases = type(self).__modmex_has_serialization_aliases__
             if not has_serialization_aliases:
                 dump_plan = (
-                    type(self).__modmex_dump_plan__
+                    (plan if (plan := type(self).__modmex_dump_plan_slot__) is not _LAZY_MISSING else type(self).__modmex_dump_plan__)
                     if profile is None
                     else _dump_plan_for(
                         type(self),
@@ -511,7 +670,7 @@ class BaseModel(metaclass=BaseModelMeta):
         if exclude is None and not include_excluded and not type_serializers:
             if not type(self).__modmex_has_serialization_aliases__:
                 dump_plan = (
-                    type(self).__modmex_dump_plan__
+                    (plan if (plan := type(self).__modmex_dump_plan_slot__) is not _LAZY_MISSING else type(self).__modmex_dump_plan__)
                     if profile is None
                     else _dump_plan_for(
                         type(self),

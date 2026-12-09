@@ -173,6 +173,9 @@ def _model_dump_default(value: Any) -> dict[str, Any]:
     return value.model_dump()
 
 
+_PLAN_BUILDING: Any = object()
+
+
 def _dump_plan_for(
     model_cls: type[Any],
     profile: str | None,
@@ -184,14 +187,22 @@ def _dump_plan_for(
     if cache is None:
         return None
     if profile not in cache:
-        cache[profile] = _build_dump_plan(
-            model_cls,
-            model_cls.__modmex_fields__,
-            base_model_type,
-            profile,
-            output_name_map,
-        )
-    return cache[profile]
+        # A model that holds itself (list[Tree] in Tree) asks for its own plan while it is built: it gets None meanwhile, and the
+        # nested value dumps through model_dump (which uses the finished plan).
+        cache[profile] = _PLAN_BUILDING
+        try:
+            cache[profile] = _build_dump_plan(
+                model_cls,
+                model_cls.__modmex_fields__,
+                base_model_type,
+                profile,
+                output_name_map,
+            )
+        except BaseException:
+            del cache[profile]
+            raise
+    plan = cache[profile]
+    return None if plan is _PLAN_BUILDING else plan
 
 
 def _rust_schema_for(
